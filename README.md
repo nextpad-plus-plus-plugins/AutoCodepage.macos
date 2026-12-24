@@ -16,41 +16,25 @@ This is a from-scratch macOS reimplementation of the Windows
 only the **feature** is reproduced here in C++/Objective-C++ — the Delphi source
 is not compiled.
 
-## ⚠️ Host limitation — the encoding is detected, not applied
+## Host versions — applied for real on 1.1.5+, detected on older hosts
 
 On Windows the plugin applies the encoding by sending the matching
 `IDM_FORMAT_*` encoding command via `NPPM_MENUCOMMAND`
-(`PerformMenuCommand(FileClassCodePage[idx])`).
+(`PerformMenuCommand(FileClassCodePage[idx])`). This port does exactly the
+same.
 
-**This macOS host exposes no plugin-reachable way to change a document's
-encoding**, so the "apply" step here is a **documented diagnostic**: the plugin
-fully detects the matching file class and the encoding it *would* set, logs it
-(`NSLog`, visible in **Console.app**), then records the buffer exactly as the real
-version would. It does **not** mutate the document encoding. Set the encoding from
-the **Encoding** menu yourself. (Detection is intentionally silent on screen — a
-popup on every tab switch would be intrusive — so the log line plus the
-prominent in-dialog notes are the surface.)
-
-Why it's blocked (precisely):
-
-- **`NPPM_SETBUFFERENCODING`** (NPPMSG+67) is *declared* in
-  `NppPluginInterfaceMac.h` but **has no handler** in the host's plugin message
-  switch (`NppPluginManager.mm`) → it falls through to the default and returns 0
-  (no-op). (`NppEditorConfig.macos` hit the same wall.)
-- **`NPPM_MENUCOMMAND`** honours only a 5-item built-in IDM whitelist
-  (`IDM_FILE_NEW/OPEN/SAVE/CLOSE/CLOSEALL`). Any `IDM_FORMAT_*` id is logged
-  "Unhandled" and returns 0.
-- **Scintilla** offers no route either: `SCI_SETCODEPAGE` only changes how the
-  editor *interprets* bytes for display, not the host buffer's saved encoding.
-  (Contrast the sibling **AutoEolFormat**, where `SCI_CONVERTEOLS` *does* exist
-  for line endings, so that port applies for real.)
-
-**One-line restore** for when the host implements encoding-set: replace the body
-of `applyEncoding()` in `src/AutoCodepage.mm` (marked `ONE-LINE RESTORE POINT`)
-with the real call, e.g.
-`nppData._sendMessage(nppData._nppHandle, NPPM_SETBUFFERENCODING, currentBufferId(), uniModeFor(idm));`
-Everything else (detection, the buffer catalog, the INI, both dialogs) is already
-production code.
+- **Nextpad++ 1.1.5 and newer** dispatch the whole Encoding family —
+  `45004–45008` (ANSI / UTF-8 / UTF-16 "set" ids) and `45020–45068` (the
+  "Character sets" charsets) — so the document encoding really switches,
+  Windows-parity.
+- **Nextpad++ 1.1.4 / 1.1.3** leave `IDM_FORMAT_*` unmapped:
+  `NPPM_MENUCOMMAND` returns 0 with no side effect, so the send doubles as the
+  capability probe. The plugin then falls back to a **detect-only diagnostic**:
+  it logs the encoding it would set (`NSLog`, visible in **Console.app**) and
+  you apply it from the **Encoding** menu. (Detection is intentionally silent
+  on screen — a popup on every tab switch would be intrusive.)
+- Codepages macOS has no converter for (OEM 720/858/861) also fall back to the
+  diagnostic on any host version.
 
 To silence the diagnostic entirely, add `NotifyOnDetect=0` under `[Header]` in the
 INI (detection and the buffer catalog still work; only the `NSLog` line is

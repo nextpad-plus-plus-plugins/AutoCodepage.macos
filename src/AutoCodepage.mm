@@ -43,52 +43,33 @@
 //   GetFileNameExt (NPPM_GETEXTPART)   → NPPM_GETFULLCURRENTPATH → pathExtension
 //   GetLanguageType (NPPM_GETCURRENTLANGTYPE) → same message
 //   GetLanguageName (NPPM_GETLANGUAGENAME)    → same message (queried live)
-//   PerformMenuCommand(IDM_FORMAT_…)   → see HOST LIMITATION below (no-op/diag)
+//   PerformMenuCommand(IDM_FORMAT_…)   → NPPM_MENUCOMMAND (see HOST GATING below)
 //   TIniFile                           → plain INI reader/writer (NSString I/O)
 //   VCL TfrmSettings / TfrmAbout       → programmatic AppKit modal NSWindow/NSPanel
 //   GetPluginConfigDir                 → NPPM_GETPLUGINSCONFIGDIR
 //
-// ── HOST LIMITATION (documented, NOT worked around — NO host change) ──────────
+// ── HOST GATING (works on 1.1.3/1.1.4, fully native on 1.1.5+) ────────────────
 // The Windows plugin applies the encoding with
 //     PerformMenuCommand(FSettings.FileClassCodePage[idx])
-// i.e. it sends the stored IDM_FORMAT_* encoding command via NPPM_MENUCOMMAND.
-// On this macOS host there is NO plugin-reachable path to set a buffer's
-// encoding / code page:
-//   • NPPM_MENUCOMMAND (NppPluginManager.mm) honours ONLY a 5-item built-in IDM
-//     whitelist (IDM_FILE_NEW/OPEN/SAVE/CLOSE/CLOSEALL = 41001/41002/41006/
-//     41003/41004). Any IDM_FORMAT_* id hits the default branch, is logged
-//     "Unhandled NPPM_MENUCOMMAND IDM=…", and returns 0.
-//   • NPPM_SETBUFFERENCODING (NPPMSG+67) is DECLARED in NppPluginInterfaceMac.h
-//     but has NO case in NppPluginManager.mm's switch → falls through to the
-//     default handler and returns 0 (no-op). (NppEditorConfig.macos hit the same
-//     wall — see its "Host limitations" note #2.)
-//   • Scintilla offers no route either: SCI_SETCODEPAGE only changes how the
-//     editor *interprets* bytes for display (UTF-8 multibyte handling); it does
-//     NOT drive the host Buffer's saved-encoding / reinterpret-and-reload
-//     machinery, which is what the Encoding menu does. (Contrast the sibling
-//     AutoEolFormat, where SCI_CONVERTEOLS *does* exist for EOL, so that port
-//     applies for real.)
+// and this port now does exactly the same: applyEncoding() sends the stored
+// IDM_FORMAT_* "set" id through NPPM_MENUCOMMAND on the current buffer
+// (NPPN_BUFFERACTIVATED has already made the target current).
 //
-// THEREFORE the "apply" step here is a clearly-documented DIAGNOSTIC no-op: the
-// plugin fully DETECTS the matching file class and the encoding it *would* set,
-// logs the intended action (NSLog, visible in Console.app), and remembers it in
-// the buffer catalog exactly as the real version would — but it cannot mutate the
-// buffer encoding. The log line is opt-out via the INI key NotifyOnDetect=0 under
-// [Header]. (We deliberately do NOT pop a dialog/notification per detection — that
-// would interrupt the user on every tab switch — so the Settings/About dialogs
-// carry a prominent note instead.)
-//
-// ── ONE-LINE RESTORE (when the host implements encoding-set) ──────────────────
-// If/when the host adds a working NPPM_SETBUFFERENCODING handler (wParam =
-// bufferId, lParam = UniMode/encoding) OR widens NPPM_MENUCOMMAND to accept
-// IDM_FORMAT_*, replace the body of applyEncoding() (marked below) with the real
-// call, e.g.:
-//     nppData._sendMessage(nppData._nppHandle, NPPM_SETBUFFERENCODING,
-//                          (uintptr_t)currentBufferId(), (intptr_t)uniModeFor(idm));
-// or, if NPPM_MENUCOMMAND is widened:
-//     nppData._sendMessage(nppData._nppHandle, NPPM_MENUCOMMAND, 0, (intptr_t)idm);
-// Nothing else in this file needs to change — detection, the catalog, the INI,
-// and both dialogs are already real.
+// Host support, by version:
+//   • 1.1.5+ dispatches the whole Encoding family — 45004–45008 (ANSI/UTF-8/
+//     UTF-16 set ids, widened NppCommandDispatch) and 45020–45068 ("Character
+//     sets" charsets → applyCharsetWindowsCodepage:, c3e.3). The call returns
+//     nonzero and the buffer encoding really switches, Windows-parity.
+//   • 1.1.4/1.1.3 leave IDM_FORMAT_* unmapped: NPPM_MENUCOMMAND returns 0 with
+//     NO side effect — so the send doubles as the capability probe. On 0 the
+//     plugin falls back to the original detect-only diagnostic (NSLog, opt-out
+//     via [Header] NotifyOnDetect=0) and the user applies via the Encoding menu.
+//   • Codepages macOS has no converter for (OEM 720/858/861) also return 0 on
+//     1.1.5 — same graceful fallback.
+// NPPM_SETBUFFERENCODING is deliberately NOT used: its Windows-parity contract
+// restricts it to new/unedited/unnamed documents, which is not what file-class
+// switching needs. (Scintilla's SCI_SETCODEPAGE is display-interpretation only
+// and never drove the host's reinterpret machinery.)
 
 #include "NppPluginInterfaceMac.h"
 #include "Scintilla.h"
@@ -562,32 +543,36 @@ static bool matchLangType() {
     return currentLangType() == g_settings.classes[g_curFileClassIdx].language;
 }
 
-// SwitchToEncoding (Main.pas): on Windows this is
-//     PerformMenuCommand(FileClassCodePage[idx]).
-// On this host there is no plugin-reachable encoding-set path (see the HOST
-// LIMITATION banner at the top of the file), so this DETECTS the target encoding
-// and surfaces it as a diagnostic instead of mutating the buffer.
+// SwitchToEncoding (Main.pas): PerformMenuCommand(FileClassCodePage[idx]) —
+// the real apply, exactly like Windows: send the stored IDM_FORMAT_* "set"
+// command (never a 45009–45013 convert id; the dialog only stores the set
+// family) through NPPM_MENUCOMMAND on the current buffer.
 //
-// ▸▸▸ ONE-LINE RESTORE POINT ◂◂◂ — when the host implements encoding-set, replace
-//     the body below with the real call (NPPM_SETBUFFERENCODING / widened
-//     NPPM_MENUCOMMAND). Detection + catalog + INI are already production code.
+// Host gating (no probe needed — the send IS the probe): Nextpad++ 1.1.5
+// dispatches the whole encoding family (45004–45008 since the widened
+// NppCommandDispatch, 45020–45068 charsets since c3e.3) and returns nonzero;
+// a 1.1.4/1.1.3 host, or a codepage macOS has no converter for (OEM
+// 720/858/861), returns 0 with no side effect — then we fall back to the
+// original detect-only diagnostic so older hosts keep today's behaviour.
 static void applyEncoding(int classIdx) {
     if (classIdx < 0 || classIdx >= (int)g_settings.classes.size()) return;
     int  idm   = g_settings.classes[classIdx].codePage;
     std::string label = encodingLabelForIdm(idm);
     std::string name  = g_settings.classes[classIdx].name;
 
-    // Diagnostic (authoritative): this is exactly what PerformMenuCommand(idm)
-    // would do on Windows. Visible in Console.app; opt-out via [Header]
-    // NotifyOnDetect=0. We deliberately do NOT pop a modal/notification on every
-    // detection — that would interrupt the user on each tab switch — so the log
-    // line plus the prominent Settings/About notes are the surface.
+    intptr_t applied = nppData._sendMessage(nppData._nppHandle, NPPM_MENUCOMMAND,
+                                            0, (intptr_t)idm);
+    if (applied != 0) return;   // host performed the encoding switch
+
+    // Detect-only fallback (old hosts / unconvertible codepage). Visible in
+    // Console.app; opt-out via [Header] NotifyOnDetect=0. We deliberately do
+    // NOT pop a modal/notification per detection — that would interrupt the
+    // user on every tab switch.
     if (g_notifyOnDetect) {
         NSLog(@"[AutoCodepage] DETECTED class \"%s\" → would set encoding \"%s\" "
-              @"(IDM_FORMAT id %d) on buffer %ld. NOT APPLIED: this host exposes no "
-              @"plugin-reachable encoding-set path (NPPM_SETBUFFERENCODING is "
-              @"declared-but-unimplemented; NPPM_MENUCOMMAND won't invoke IDM_FORMAT_*). "
-              @"Set the encoding manually via the Encoding menu.",
+              @"(IDM_FORMAT id %d) on buffer %ld, but this host did not accept the "
+              @"command (needs Nextpad++ 1.1.5+, or macOS has no converter for this "
+              @"codepage). Set the encoding manually via the Encoding menu.",
               name.c_str(), label.c_str(), idm, (long)currentBufferId());
     }
 }
@@ -908,11 +893,11 @@ static const int kEncodingEntryCount =
     _extField.toolTip = @"Separate multiple extensions by semicolon";
     [root addSubview:_extField];
 
-    // ── Host-limitation note (this port cannot apply the encoding) ──
+    // ── Host-version note (encoding is applied for real on Nextpad++ 1.1.5+) ──
     NSTextField *note = [NSTextField wrappingLabelWithString:
-        @"Note: this host has no plugin API to change a document's encoding yet, "
-        @"so AutoCodepage detects the target encoding and tells you what it would "
-        @"set — apply it via the Encoding menu."];
+        @"Note: applying the encoding automatically requires Nextpad++ 1.1.5 or "
+        @"newer. On older versions AutoCodepage detects the target encoding and "
+        @"logs what it would set — apply it via the Encoding menu."];
     note.frame = NSMakeRect(rightX, fieldY - 104, listW, 76);
     note.font = [NSFont systemFontOfSize:10];
     note.textColor = [NSColor secondaryLabelColor];
@@ -1251,11 +1236,11 @@ static void showAbout() {
         info.editable = NO; info.bordered = NO; info.drawsBackground = NO;
         [content addSubview:info];
 
-        // Host-limitation line, so the user understands the diagnostic behaviour.
+        // Host-version line, so the user understands behaviour on older hosts.
         NSTextField *limit = [NSTextField wrappingLabelWithString:
-            @"This host has no plugin API to set a document's encoding yet, so the "
-            @"plugin detects and reports the target encoding instead of applying it. "
-            @"Set it via the Encoding menu."];
+            @"Automatic encoding switching requires Nextpad++ 1.1.5 or newer. On "
+            @"older versions the plugin detects and reports the target encoding "
+            @"instead of applying it — set it via the Encoding menu."];
         limit.frame = NSMakeRect(20, 70, 400, 44);
         limit.font = [NSFont systemFontOfSize:10];
         limit.textColor = [NSColor secondaryLabelColor];
